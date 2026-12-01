@@ -1,0 +1,281 @@
+"""Discover image models and save one result from the configured Sub2API gateway."""
+
+import argparse
+import base64
+import binascii
+from datetime import datetime
+from hashlib import sha256
+from http.client import HTTPException
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import NamedTemporaryFile
+from time import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+FORMATS = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp"}
+MODEL_CACHE_TTL = 300
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Never forward the gateway credential to a redirect target.
+        return None
+
+
+def gateway_base():
+    base = (os.getenv("SUB2API_IMAGE_BASE_URL", "").strip()
+            or os.getenv("ANTHROPIC_BASE_URL", "").strip()).rstrip("/")
+    try:
+        url = urlsplit(base)
+        secure = url.scheme == "https" or (
+            url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}
+        )
+        if not (secure and url.hostname) or url.username is not None or any(
+            ch in base for ch in "?#\r\n\t "
+        ):
+            raise ValueError
+    except ValueError:
+        raise ValueError("请通过 SUB2API_IMAGE_BASE_URL 或 ANTHROPIC_BASE_URL 配置 Sub2API HTTPS 网关（本机可用 HTTP）。") from None
+    return base.removesuffix("/v1") if url.path.endswith("/v1") else base
+
+
+def gateway_key():
+    names = ("SUB2API_IMAGE_API_KEY",)
+    if not os.getenv("SUB2API_IMAGE_BASE_URL", "").strip():
+        names += ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY")
+    for name in names:
+        if value := os.getenv(name, "").strip():
+            return value
+    raise ValueError("未找到 Sub2API 凭据；请检查 Claude Code 网关令牌或设置 SUB2API_IMAGE_API_KEY。")
+
+
+def request_gateway(base, key, path, body=None, stream=False):
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Accept": "text/event-stream" if stream else "application/json",
+        "User-Agent": "Claude-Code-Sub2API-Image/1.0",
+    }
+    data = None
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    return build_opener(NoRedirect).open(Request(base + path, data=data, headers=headers), timeout=300 if body is not None else 30)
+
+
+def image_route(model):
+    # /v1/models does not guarantee modality metadata; follow Sub2API's model families.
+    name = model.rsplit("/", 1)[-1].lower()
+    if name.startswith("gpt-image-"):
+        # Keep the historically stable path for this model only; native Images
+        # preserves the chosen model for newer versions (including GPT Image 2.6).
+        return "responses" if name == "gpt-image-2" else "images-stream"
+    if name == "grok-imagine" or name.startswith("grok-imagine-image"):
+        return "images-json"
+    if name.startswith("gemini-") and (name.endswith("-image") or "-image-" in name):
+        return "gemini"
+    return None
+
+
+def model_ids(base, key, refresh=False):
+    cache_dir = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache") / "sub2api-image"
+    scope = sha256(f"{base}\0{key}".encode()).hexdigest()
+    cache = cache_dir / f"{scope}.json"
+    if not refresh:
+        try:
+            with cache.open(encoding="utf-8") as file:
+                if 0 <= time() - os.fstat(file.fileno()).st_mtime < MODEL_CACHE_TTL:
+                    ids = json.load(file)
+                    if isinstance(ids, list) and all(isinstance(model, str) and model.isprintable() for model in ids):
+                        return ids
+        except (OSError, ValueError):
+            pass  # Cache failures should not prevent a live lookup.
+
+    with request_gateway(base, key, "/v1/models") as response:
+        payload = json.load(response)
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        raise ValueError("网关没有返回有效的模型列表。")
+    ids = sorted({item["id"] for item in data if isinstance(item, dict)
+                  and isinstance(item.get("id"), str) and item["id"].isprintable()})
+    temp = None
+    try:
+        cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=cache_dir, delete=False) as file:
+            temp = Path(file.name)
+            json.dump(ids, file, ensure_ascii=False)
+        temp.replace(cache)
+    except OSError:
+        if temp:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return ids
+
+
+def sse_events(response):
+    data = []
+    for line in response:
+        line = line.rstrip(b"\r\n")
+        if line.startswith(b"data:"):
+            data.append(line[5:].lstrip(b" "))
+        elif not line and data:
+            payload = b"\n".join(data)
+            data.clear()
+            if payload == b"[DONE]":
+                return
+            yield json.loads(payload)
+    if data and data != [b"[DONE]"]:
+        yield json.loads(b"\n".join(data))
+
+
+def image_result(item):
+    if item.get("type") == "image_generation_call" and item.get("status") in (None, "completed"):
+        return item.get("result")
+    return None
+
+
+def read_result(response, route):
+    if response.headers.get_content_type() == "application/json" and route != "responses":
+        payload = json.load(response)
+        if route == "gemini":
+            for candidate in payload.get("candidates", []):
+                for part in candidate.get("content", {}).get("parts", []):
+                    inline = part.get("inlineData") or part.get("inline_data") or {}
+                    if inline.get("data"):
+                        return inline["data"]
+        else:
+            for item in payload.get("data", []):
+                if item.get("b64_json"):
+                    return item["b64_json"]
+        raise ValueError("网关没有返回可保存的图片数据。")
+    if response.headers.get_content_type() != "text/event-stream":
+        raise ValueError("网关没有返回预期的图片响应，请检查 Sub2API 地址和路由。")
+    pending = None
+    for event in sse_events(response):
+        kind = event.get("type")
+        if kind == "image_generation.completed" and route == "images-stream" and event.get("b64_json"):
+            return event["b64_json"]
+        if kind == "response.output_item.done":
+            pending = pending or image_result(event.get("item", {}))
+        elif kind == "response.completed":
+            for item in event.get("response", {}).get("output", []):
+                if result := image_result(item):
+                    return result
+            if pending:
+                return pending
+            raise ValueError("请求已结束，但没有返回最终图片。")
+        elif kind in {"error", "response.failed", "response.incomplete", "response.cancelled"}:
+            raise ValueError(f"上游未完成生图（{kind}）。")
+    raise ValueError("流在收到完成事件前结束，未保存图片。")
+
+
+def image_suffix(image):
+    if image.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if image.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if image.startswith(b"RIFF") and image[8:12] == b"WEBP":
+        return ".webp"
+    raise ValueError("返回的图片不是可识别的 PNG、JPEG 或 WebP。")
+
+
+def generate(args, base, key):
+    if args.output:
+        if args.output.suffix.lower() not in FORMATS:
+            raise ValueError("输出文件名须以 .png、.jpg、.jpeg 或 .webp 结尾。")
+        if not args.output.parent.is_dir() or os.path.lexists(args.output):
+            raise ValueError("输出目录不存在或目标文件已存在，请换一个路径。")
+    prompt = sys.stdin.buffer.read().decode("utf-8").removesuffix("\n")
+    if not prompt.strip():
+        raise ValueError("缺少提示词，请通过标准输入提供。")
+    if args.model not in model_ids(base, key):
+        raise ValueError("所选模型不在当前 Key 的模型列表中；可用 --refresh-models 重新查询。")
+    route = image_route(args.model) or "images-json"
+    output_format = FORMATS[args.output.suffix.lower()] if args.output else "png"
+    if route == "responses":
+        path = "/v1/responses"
+        tool = {"type": "image_generation", "action": "generate", "model": args.model, "output_format": output_format}
+        if args.size:
+            tool["size"] = args.size
+        body = {
+            "model": os.getenv("SUB2API_IMAGES_MAIN_MODEL", "").strip() or "gpt-5.6-luna",
+            "instructions": "Use the user's image prompt verbatim when invoking the image generation tool.",
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": prompt}]}],
+            "stream": True,
+            "store": False,
+            "tools": [tool],
+            "tool_choice": {"type": "image_generation"},
+        }
+    elif route == "gemini":
+        path = f"/v1beta/models/{quote(args.model, safe='')}:generateContent"
+        if args.size:
+            prompt += f"\nRequested image dimensions: {args.size}."
+        body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]}}
+    else:
+        path = "/v1/images/generations"
+        body = {"model": args.model, "prompt": prompt, "n": 1, "response_format": "b64_json"}
+        if route == "images-stream":
+            body.update(stream=True, output_format=output_format)
+        if args.size:
+            body["size"] = args.size
+    with request_gateway(base, key, path, body, stream=route in {"responses", "images-stream"}) as response:
+        result = read_result(response, route)
+    try:
+        image = base64.b64decode(result, validate=True)
+    except (ValueError, binascii.Error, TypeError):
+        raise ValueError("网关返回了无效的 Base64 图片数据。") from None
+    suffix = image_suffix(image)
+    output = args.output or Path(datetime.now().strftime("image-%Y%m%d-%H%M%S-%f") + suffix)
+    if FORMATS.get(output.suffix.lower()) != FORMATS[suffix]:
+        output = output.with_suffix(suffix)
+        print("实际图片格式与请求不同，按实际格式保存。", file=sys.stderr)
+    with output.open("xb") as file:
+        file.write(image)
+    print(output.resolve())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--list-models", action="store_true", help="列出可识别的生图模型（缓存 5 分钟）")
+    mode.add_argument("--refresh-models", action="store_true", help="跳过缓存，重新查询生图模型")
+    mode.add_argument("--model", help="从当前网关模型列表选择的模型 ID")
+    parser.add_argument("--size", help="图片尺寸，例如 1536x1024")
+    parser.add_argument("--output", type=Path, help="保存路径（不覆盖文件）")
+    args = parser.parse_args()
+    try:
+        base, key = gateway_base(), gateway_key()
+        if args.list_models or args.refresh_models:
+            models = model_ids(base, key, refresh=args.refresh_models)
+            print(json.dumps([model for model in models if image_route(model)], ensure_ascii=False))
+        else:
+            generate(args, base, key)
+    except HTTPError as exc:
+        hints = {401: "检查 Key", 403: "检查分组生图权限和模型白名单", 404: "检查网关入口和模型路由",
+                 429: "检查速率、额度和并发限制"}
+        message = f"Sub2API 返回 HTTP {exc.code}：{hints.get(exc.code, '检查网关日志和模型配置')}。"
+    except (URLError, HTTPException, TimeoutError, ConnectionError):
+        message = "连接 Sub2API 失败、断开或长时间未收到数据。"
+    except (json.JSONDecodeError, UnicodeError):
+        message = "输入不是 UTF-8，或网关返回了无法解析的 SSE 数据。"
+    except FileExistsError:
+        message = "图片目标路径已存在，未覆盖。"
+    except OSError:
+        message = "读取流或写入图片失败，请检查连接和文件权限。"
+    except ValueError as exc:
+        message = str(exc)
+    else:
+        return 0
+    print(f"生图失败：{message}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

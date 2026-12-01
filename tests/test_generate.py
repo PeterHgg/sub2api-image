@@ -1,0 +1,125 @@
+import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Thread
+import unittest
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "generate.py"
+PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX1sAAAAASUVORK5CYII="
+MODELS = ("gpt-image-2", "gpt-image-2.6-flare", "grok-imagine-image-2.0", "gemini-3.1-flash-image-preview")
+
+
+class MockGateway(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def reply(self, body, stream=False):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
+        self.end_headers()
+        if stream:
+            body = "".join(f"data: {json.dumps(event)}\n\n" for event in body)
+        else:
+            body = json.dumps(body)
+        self.wfile.write(body.encode())
+
+    def do_GET(self):
+        self.server.requests.append(("GET", self.path, self.headers.get("Authorization"), None))
+        self.reply({"data": [{"id": model} for model in (*MODELS, "text-only")]})
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.requests.append(("POST", self.path, self.headers.get("Authorization"), body))
+        if self.path == "/v1/responses":
+            image = {"type": "image_generation_call", "result": PNG}
+            events = [{"type": "response.output_item.done", "item": image}]
+            if not self.server.truncated:
+                events.append({"type": "response.completed", "response": {"output": []}})
+            self.reply(events, stream=True)
+        elif self.path.endswith(":generateContent"):
+            self.reply({"candidates": [{"content": {"parts": [{"inlineData": {"data": PNG}}]}}]})
+        elif body.get("stream"):
+            self.reply([{"type": "image_generation.completed", "b64_json": PNG}], stream=True)
+        else:
+            self.reply({"data": [{"b64_json": PNG}]})
+
+
+class GeneratorTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), MockGateway)
+        self.server.requests = []
+        self.server.truncated = False
+        thread = Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.env = {**os.environ, "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1",
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:1", "ANTHROPIC_AUTH_TOKEN": "mock-chat-key",
+                    "SUB2API_IMAGE_BASE_URL": f"http://127.0.0.1:{self.server.server_port}/v1/",
+                    "SUB2API_IMAGE_API_KEY": "mock-image-key", "XDG_CACHE_HOME": str(self.directory / "cache")}
+
+    def run_cli(self, *args):
+        return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], cwd=self.directory,
+                              input="窗边的小橘猫\n", text=True, capture_output=True, env=self.env, timeout=10)
+
+    def test_discovery_cache_and_key_isolation(self):
+        first = self.run_cli("--list-models")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(json.loads(first.stdout), sorted(MODELS))
+        self.assertEqual(self.run_cli("--list-models").stdout, first.stdout)
+        self.assertEqual(len(self.server.requests), 1)
+        self.assertEqual(self.server.requests[0][:3], ("GET", "/v1/models", "Bearer mock-image-key"))
+        self.assertEqual(self.run_cli("--refresh-models").stdout, first.stdout)
+        self.env["SUB2API_IMAGE_API_KEY"] = "mock-other-key"
+        self.assertEqual(self.run_cli("--list-models").stdout, first.stdout)
+        self.assertEqual(len(self.server.requests), 3)
+
+    def test_generation_routes_and_uses_cached_models(self):
+        self.assertEqual(self.run_cli("--list-models").returncode, 0)
+        for i, (model, path) in enumerate(zip(MODELS, (
+            "/v1/responses", "/v1/images/generations", "/v1/images/generations",
+            "/v1beta/models/gemini-3.1-flash-image-preview:generateContent",
+        ))):
+            with self.subTest(model=model):
+                result = self.run_cli("--model", model, "--output", f"sample-{i}.webp")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                output = Path(result.stdout.strip())
+                self.assertEqual(output.name, f"sample-{i}.png")
+                self.assertEqual(output.read_bytes(), base64.b64decode(PNG))
+                method, actual_path, _, body = self.server.requests[-1]
+                self.assertEqual((method, actual_path), ("POST", path))
+                if path == "/v1/responses":
+                    self.assertEqual(body["tools"][0]["model"], model)
+                elif path == "/v1/images/generations":
+                    self.assertEqual(body["model"], model)
+        self.assertEqual([method for method, *_ in self.server.requests], ["GET", *["POST"] * 4])
+        self.assertNotEqual(self.run_cli("--model", "not-listed").returncode, 0)
+        self.assertNotEqual(self.run_cli("--model", MODELS[0], "--output", "sample-0.png").returncode, 0)
+        self.assertEqual(len(self.server.requests), 5)
+
+    def test_truncated_stream_saves_nothing(self):
+        self.server.truncated = True
+        result = self.run_cli("--model", MODELS[0], "--output", "incomplete.png")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.directory / "incomplete.png").exists())
+
+    def test_reuses_existing_claude_code_gateway(self):
+        self.env["ANTHROPIC_BASE_URL"] = self.env.pop("SUB2API_IMAGE_BASE_URL")
+        del self.env["SUB2API_IMAGE_API_KEY"]
+        result = self.run_cli("--list-models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server.requests[0][:3], ("GET", "/v1/models", "Bearer mock-chat-key"))
+
+    def test_separate_gateway_never_receives_chat_key(self):
+        del self.env["SUB2API_IMAGE_API_KEY"]
+        self.assertNotEqual(self.run_cli("--list-models").returncode, 0)
+        self.assertEqual(self.server.requests, [])
