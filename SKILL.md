@@ -1,7 +1,7 @@
 ---
 name: sub2api-image
 description: Generate actual still images through a configured Sub2API gateway. Use when the user asks to draw or generate a new picture, illustration, cover, poster, or photo (生图、生成图片、画一张图、做张封面), or to list, refresh, or change Sub2API image models. Do not use for prompt writing only, image editing, charts, or SVG/code requests. Respect explicit requests for a different provider.
-compatibility: Requires Python 3.9 or newer, a shell, and network access to a configured Sub2API gateway.
+compatibility: Requires Python 3.9 or newer (3.11+ for automatic Codex config.toml loading), a shell, and network access to a configured Sub2API gateway.
 ---
 
 # Sub2API 生图
@@ -24,7 +24,8 @@ compatibility: Requires Python 3.9 or newer, a shell, and network access to a co
 
 ## 连接与诊断
 
-- 只调用配置的 Sub2API 网关。Claude Code 已通过 Sub2API 聊天时，脚本复用 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN`（也接受 `ANTHROPIC_API_KEY`）。可用 `SUB2API_IMAGE_API_KEY` 指定同网关专用 Key；使用独立的 `SUB2API_IMAGE_BASE_URL` 时必须同时设置该专用 Key。不要读出、显示或提交凭据值。
+- 优先使用显式配置的 `SUB2API_IMAGE_BASE_URL` 和 `SUB2API_IMAGE_API_KEY`。否则，如果设置了 `ANTHROPIC_BASE_URL`，复用该网关及 `ANTHROPIC_AUTH_TOKEN`（也接受 `ANTHROPIC_API_KEY`）；同网关可用 `SUB2API_IMAGE_API_KEY` 覆盖 Key。
+- 两者都未设置时，脚本自动读取 `$CODEX_HOME/config.toml`（默认 `~/.codex/config.toml`）里顶层 `model_provider` 选中的自定义 provider 的 `base_url`，以及其 `env_key` 引用的环境变量或已有的 `experimental_bearer_token`。只让脚本读取配置，不要在会话中打开或输出含密钥的配置内容。脚本不会读取 `auth.json`、登录令牌、项目配置或命令行 profile 覆盖；使用这些配置方式时请显式设置生图地址和 Key。
 - 用户选中 `gpt-image-2` 时走 Responses 流式接口（主模型可通过 `SUB2API_IMAGES_MAIN_MODEL` 设置）；其它 GPT Image 模型走流式 Images API。Grok Imagine 走 Images JSON，Gemini 图像模型走原生 `/v1beta`。不自动换模型。
 - 401 检查 Key；403 检查分组「允许生图」和模型白名单；404 检查网关地址和路由；429 检查用量额度、速率或并发限制。
 - 不自动重试。即使断流，上游也可能已经计费；报告失败，征得用户同意后再提交生成请求。遵从客户端的 Bash 和网络权限提示。

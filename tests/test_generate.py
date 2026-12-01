@@ -161,3 +161,73 @@ class GeneratorTests(unittest.TestCase):
         del self.env["SUB2API_IMAGE_API_KEY"]
         self.assertNotEqual(self.run_cli("--list-models").returncode, 0)
         self.assertEqual(self.server.requests, [])
+
+    def codex_config(self, auth, *, use_default_home=False, selected="relay"):
+        for name in ("SUB2API_IMAGE_BASE_URL", "SUB2API_IMAGE_API_KEY", "ANTHROPIC_BASE_URL"):
+            self.env.pop(name, None)
+        if use_default_home:
+            self.env.pop("CODEX_HOME", None)
+            self.env["HOME"] = self.env["USERPROFILE"] = str(self.directory)
+            codex_home = self.directory / ".codex"
+        else:
+            codex_home = self.directory / "codex"
+            self.env["CODEX_HOME"] = str(codex_home)
+        codex_home.mkdir()
+        path = codex_home / "config.toml"
+        path.write_text(
+            f'model_provider = "{selected}"\n'
+            '[model_providers.other]\nbase_url = "http://127.0.0.1:1"\n'
+            'env_key = "ANTHROPIC_AUTH_TOKEN"\n'
+            '[model_providers.relay]\n'
+            f'base_url = "http://127.0.0.1:{self.server.server_port}/v1/"\n'
+            f'{auth}\n', encoding="utf-8",
+        )
+        return path
+
+    @unittest.skipIf(sys.version_info < (3, 11), "Codex TOML support requires Python 3.11+")
+    def test_codex_selected_provider_uses_its_env_key(self):
+        self.codex_config('env_key = "MOCK_CODEX_KEY"')
+        self.env["MOCK_CODEX_KEY"] = "mock-codex-key"
+        result = self.run_cli("--list-models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), sorted(MODELS))
+        self.assertEqual(self.server.requests[0][:3], ("GET", "/v1/models", "Bearer mock-codex-key"))
+        result = self.run_cli("--model", MODELS[1])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server.requests[1][:3], ("POST", "/v1/images/generations", "Bearer mock-codex-key"))
+
+    @unittest.skipIf(sys.version_info < (3, 11), "Codex TOML support requires Python 3.11+")
+    def test_codex_default_home_uses_existing_bearer_token(self):
+        self.codex_config('experimental_bearer_token = "mock-inline-key"', use_default_home=True)
+        result = self.run_cli("--list-models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server.requests[0][:3], ("GET", "/v1/models", "Bearer mock-inline-key"))
+        self.assertNotIn("mock-inline-key", result.stdout + result.stderr)
+
+    @unittest.skipIf(sys.version_info < (3, 11), "Codex TOML support requires Python 3.11+")
+    def test_codex_missing_env_key_does_not_read_other_credentials(self):
+        path = self.codex_config('env_key = "MOCK_CODEX_KEY"\nexperimental_bearer_token = "mock-inline-key"')
+        self.env.pop("MOCK_CODEX_KEY", None)
+        path.with_name("auth.json").write_text('{"OPENAI_API_KEY": "mock-login-key"}', encoding="utf-8")
+        result = self.run_cli("--list-models")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("env_key", result.stderr)
+        self.assertEqual(self.server.requests, [])
+
+    @unittest.skipIf(sys.version_info < (3, 11), "Codex TOML support requires Python 3.11+")
+    def test_codex_ignores_unselected_provider_and_hides_parse_errors(self):
+        path = self.codex_config('experimental_bearer_token = "mock-inline-key"', selected="openai")
+        self.assertNotEqual(self.run_cli("--list-models").returncode, 0)
+        self.assertEqual(self.server.requests, [])
+        path.write_text('experimental_bearer_token = "mock-invalid-secret\n', encoding="utf-8")
+        result = self.run_cli("--list-models")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("无法读取或解析", result.stderr)
+        self.assertNotIn("mock-invalid-secret", result.stderr)
+
+    def test_explicit_gateway_config_takes_precedence_over_codex(self):
+        self.env["CODEX_HOME"] = str(self.directory)
+        (self.directory / "config.toml").write_text("invalid TOML", encoding="utf-8")
+        result = self.run_cli("--list-models")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server.requests[0][:3], ("GET", "/v1/models", "Bearer mock-image-key"))

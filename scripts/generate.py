@@ -27,9 +27,8 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def gateway_base():
-    base = (os.getenv("SUB2API_IMAGE_BASE_URL", "").strip()
-            or os.getenv("ANTHROPIC_BASE_URL", "").strip()).rstrip("/")
+def normalize_gateway_base(base):
+    base = base.strip().rstrip("/")
     try:
         url = urlsplit(base)
         secure = url.scheme == "https" or (
@@ -40,18 +39,65 @@ def gateway_base():
         ):
             raise ValueError
     except ValueError:
-        raise ValueError("请通过 SUB2API_IMAGE_BASE_URL 或 ANTHROPIC_BASE_URL 配置 Sub2API HTTPS 网关（本机可用 HTTP）。") from None
+        raise ValueError("Sub2API 网关地址必须是 HTTPS（本机回环可用 HTTP），且不能包含凭据、查询参数或片段。") from None
     return base.removesuffix("/v1") if url.path.endswith("/v1") else base
 
 
-def gateway_key():
-    names = ("SUB2API_IMAGE_API_KEY",)
-    if not os.getenv("SUB2API_IMAGE_BASE_URL", "").strip():
-        names += ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY")
-    for name in names:
-        if value := os.getenv(name, "").strip():
-            return value
-    raise ValueError("未找到 Sub2API 凭据；请检查 Claude Code 网关令牌或设置 SUB2API_IMAGE_API_KEY。")
+def codex_gateway():
+    config_path = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
+    if not config_path.is_file():
+        raise ValueError("未配置 Sub2API 网关；请配置 Codex provider 或设置 SUB2API_IMAGE_BASE_URL 和 SUB2API_IMAGE_API_KEY。")
+    try:
+        import tomllib
+    except ImportError:
+        raise ValueError("自动读取 Codex config.toml 需要 Python 3.11+；也可显式设置生图网关地址和 Key。") from None
+    try:
+        with config_path.open("rb") as file:
+            config = tomllib.load(file)
+    except (OSError, ValueError):
+        # TOML diagnostics may contain source text; never print the parser error.
+        raise ValueError("无法读取或解析 Codex config.toml，请在本地检查文件。") from None
+
+    provider_id = config.get("model_provider")
+    providers = config.get("model_providers", {})
+    provider = providers.get(provider_id) if isinstance(providers, dict) and isinstance(provider_id, str) else None
+    base = provider.get("base_url") if isinstance(provider, dict) else None
+    if not isinstance(base, str) or not base.strip():
+        raise ValueError("Codex config.toml 未选中带 base_url 的自定义 provider；请配置 Sub2API provider 或显式设置生图地址和 Key。")
+    base = normalize_gateway_base(base)
+
+    env_key = provider.get("env_key")
+    if isinstance(env_key, str) and env_key:
+        key = os.getenv(env_key, "").strip()
+        if not key:
+            raise ValueError("Codex provider 的 env_key 未注入当前进程；请在启动 Codex 的环境中设置该变量。")
+    else:
+        bearer = provider.get("experimental_bearer_token")
+        key = bearer.strip() if isinstance(bearer, str) else ""
+        if not key:
+            raise ValueError("Codex provider 未配置 env_key 或 bearer token；不会读取登录凭据，请显式设置生图地址和 Key。")
+    return base, key
+
+
+def gateway_credentials():
+    image_base = os.getenv("SUB2API_IMAGE_BASE_URL", "").strip()
+    image_key = os.getenv("SUB2API_IMAGE_API_KEY", "").strip()
+    if image_base:
+        if not image_key:
+            raise ValueError("使用 SUB2API_IMAGE_BASE_URL 时必须同时设置 SUB2API_IMAGE_API_KEY。")
+        return normalize_gateway_base(image_base), image_key
+
+    chat_base = os.getenv("ANTHROPIC_BASE_URL", "").strip()
+    if chat_base:
+        key = (image_key or os.getenv("ANTHROPIC_AUTH_TOKEN", "").strip()
+               or os.getenv("ANTHROPIC_API_KEY", "").strip())
+        if not key:
+            raise ValueError("未找到 Claude Code 网关 Key；请检查令牌或设置 SUB2API_IMAGE_API_KEY。")
+        return normalize_gateway_base(chat_base), key
+
+    if image_key:
+        raise ValueError("未配置专用生图 Key 对应的网关；请同时设置 SUB2API_IMAGE_BASE_URL。")
+    return codex_gateway()
 
 
 def request_gateway(base, key, path, body=None, stream=False):
@@ -289,7 +335,9 @@ def main():
     parser.add_argument("--output", type=Path, help="保存路径（不覆盖文件）")
     args = parser.parse_args()
     try:
-        base, key = gateway_base(), gateway_key()
+        base, key = gateway_credentials()
+        if not all("!" <= char <= "~" for char in key):
+            raise ValueError("Sub2API Key 包含无效字符，请在本地检查配置。")
         if args.default_model:
             print(json.dumps(default_model(base, key), ensure_ascii=False))
         elif args.set_default_model is not None:

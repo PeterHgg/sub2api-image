@@ -1,22 +1,45 @@
 # Sub2API Image Skill
 
-通过自己的 Sub2API 网关，在 Claude Code 中用自然语言生成图片。Skill 动态查询当前 Key 的模型列表，让你选择模型，再把生成结果保存到工作区。不改聊天模型，也不需要安装 Python 第三方依赖。
+通过自己的 Sub2API 网关，在 Claude Code 或 Codex 中用自然语言生成图片。Skill 动态查询当前 Key 的模型列表，让你选择模型，再把生成结果保存到工作区。不改聊天模型，也不需要安装 Python 第三方依赖。
 
 ## 安装
 
-需要 Python 3.9+、Git，以及一个已启用生图权限的 Sub2API 分组。从启用了 Claude Code 的环境执行：
+需要 Python 3.9+（自动读取 Codex TOML 需要 3.11+）、Git，以及一个已启用生图权限的 Sub2API 分组。
+
+**Claude Code**：
 
 ```bash
 mkdir -p ~/.claude/skills
 git clone https://github.com/PeterHgg/sub2api-image.git ~/.claude/skills/sub2api-image
 ```
 
-访问私有仓库需要有读取权限。若已安装同名 Skill，先备份或移走旧目录，再克隆。要只在单个项目使用，可改为克隆到该项目的 `.claude/skills/sub2api-image`。
+**Codex**：
+
+```bash
+mkdir -p ~/.agents/skills
+git clone https://github.com/PeterHgg/sub2api-image.git ~/.agents/skills/sub2api-image
+```
+
+在 Codex 中可用 `$sub2api-image` 手动调用。若已安装同名 Skill，更新已有克隆即可；非克隆安装请先备份或移走旧目录。只想在一个项目使用，可将安装路径改为该项目下的 `.claude/skills/sub2api-image` 或 `.agents/skills/sub2api-image`。
 
 ## 配置
 
-- **Claude Code 已使用 Sub2API**：复用进程中的 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN`（也支持 `ANTHROPIC_API_KEY`），无需额外配置。同一网关若有专门的生图 Key，可设置 `SUB2API_IMAGE_API_KEY`，列表查询和生图都会优先使用它。
-- **聊天与生图使用不同网关**：在启动 Claude Code 的环境中设置 `SUB2API_IMAGE_BASE_URL` 和 `SUB2API_IMAGE_API_KEY`。设置独立地址后不会回退使用聊天令牌。
+按以下顺序选择配置，地址与凭据一起解析，不跨网关混用：
+
+1. **显式生图配置**：在启动客户端的环境中同时设置 `SUB2API_IMAGE_BASE_URL` 和 `SUB2API_IMAGE_API_KEY`。显式指定地址后不会回退使用聊天令牌。
+2. **Claude Code 已使用 Sub2API**：复用进程中的 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN`（或 `ANTHROPIC_API_KEY`）；同一网关有专用生图 Key 时，可用 `SUB2API_IMAGE_API_KEY` 覆盖 Key。
+3. **Codex 已使用 Sub2API**：自动读取 `$CODEX_HOME/config.toml`（默认 `~/.codex/config.toml`），通过顶层 `model_provider` 找到 `[model_providers.<名称>]`，复用该 provider 的 `base_url`，以及 `env_key` 指向的环境变量。例如：
+
+   ```toml
+   model_provider = "sub2api"
+
+   [model_providers.sub2api]
+   base_url = "https://sub2api.example.com/v1"
+   wire_api = "responses"
+   env_key = "SUB2API_API_KEY"
+   ```
+
+   已有 `experimental_bearer_token` 的配置也支持；新配置建议用 `env_key`。不会读取 `auth.json` 或 Codex 登录令牌，也不会读取项目配置或推断 `--profile` / `-c` 覆盖。若你用这些方式切换网关，请显式设置生图配置。Codex 执行脚本时需要能读取用户配置、访问对应环境变量并连接网关。
 
 地址使用 Sub2API 的 HTTPS 网关地址，可带 `/v1`；本机回环地址允许 HTTP。请通过环境变量或本地秘密管理工具注入 Key，不要提交凭据。
 
