@@ -22,7 +22,9 @@ git clone https://github.com/PeterHgg/sub2api-image.git ~/.claude/skills/sub2api
 
 ## 使用
 
-在 Claude Code 中说「帮我画一张橘色小猫」，或用 `/sub2api-image` 手动调用。没指定模型时，先列出生图候选，再由你选择。也可以直接说「用 `gpt-image-2.6-flare` 画一张橘色小猫」，前提是该模型在网关列表中。
+在 Claude Code 中说「帮我画一张橘色小猫」，或用 `/sub2api-image` 手动调用。首次使用时从候选中选一个模型；下次没指定模型时，默认沿用上次选择。每次生成前，Claude Code 都会告诉你这次用的是哪个模型，并提醒你想换模型就主动告诉它；这是告知，不会停下来等确认。要换模型，直接说「换个生图模型」，或说「用 `gpt-image-2.6-flare` 画一张橘色小猫」。新选择验证通过后就成为下次默认值。
+
+选择按网关和 Key 保存在本机，跨会话生效，不会存储原始 Key。换网关、换 Key，或上次选的模型从列表里移除时，需要重新选择。
 
 - 列表从 `/v1/models` 获取，按网关和 Key 缓存 5 分钟。说「刷新 Sub2API 生图模型列表」可即时重新查询；查询列表不消耗生图额度。
 - `/v1/models` 没有统一的生图能力字段，候选按模型家族识别。自定义别名可通过准确的模型 ID 指定；调用仍以网关权限和路由为准。
@@ -36,6 +38,8 @@ git clone https://github.com/PeterHgg/sub2api-image.git ~/.claude/skills/sub2api
 ```bash
 python3 scripts/generate.py --list-models
 python3 scripts/generate.py --refresh-models
+python3 scripts/generate.py --default-model  # 仅查询上次选择，不生图
+python3 scripts/generate.py --set-default-model 'gpt-image-2.6-flare'  # 仅切换模型，不生图
 python3 scripts/generate.py --model 'gpt-image-2.6-flare' --output ./cat.png <<'IMAGE_PROMPT'
 一张温馨的照片：橘色小猫坐在窗边，暖色自然光。
 IMAGE_PROMPT

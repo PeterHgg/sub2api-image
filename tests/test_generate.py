@@ -31,7 +31,7 @@ class MockGateway(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.requests.append(("GET", self.path, self.headers.get("Authorization"), None))
-        self.reply({"data": [{"id": model} for model in (*MODELS, "text-only")]})
+        self.reply({"data": [{"id": model} for model in self.server.models]})
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -57,6 +57,7 @@ class GeneratorTests(unittest.TestCase):
         self.directory = Path(temporary.name)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), MockGateway)
         self.server.requests = []
+        self.server.models = (*MODELS, "text-only")
         self.server.truncated = False
         thread = Thread(target=self.server.serve_forever, daemon=True)
         thread.start()
@@ -65,7 +66,8 @@ class GeneratorTests(unittest.TestCase):
         self.env = {**os.environ, "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1",
                     "ANTHROPIC_BASE_URL": "http://127.0.0.1:1", "ANTHROPIC_AUTH_TOKEN": "mock-chat-key",
                     "SUB2API_IMAGE_BASE_URL": f"http://127.0.0.1:{self.server.server_port}/v1/",
-                    "SUB2API_IMAGE_API_KEY": "mock-image-key", "XDG_CACHE_HOME": str(self.directory / "cache")}
+                    "SUB2API_IMAGE_API_KEY": "mock-image-key", "XDG_CACHE_HOME": str(self.directory / "cache"),
+                    "XDG_STATE_HOME": str(self.directory / "state")}
 
     def run_cli(self, *args):
         return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], cwd=self.directory,
@@ -105,6 +107,42 @@ class GeneratorTests(unittest.TestCase):
         self.assertNotEqual(self.run_cli("--model", "not-listed").returncode, 0)
         self.assertNotEqual(self.run_cli("--model", MODELS[0], "--output", "sample-0.png").returncode, 0)
         self.assertEqual(len(self.server.requests), 5)
+
+    def test_reuses_last_selection_and_accepts_new_selection(self):
+        self.assertEqual(json.loads(self.run_cli("--default-model").stdout), None)
+        self.assertNotEqual(self.run_cli().returncode, 0)
+        self.assertEqual(self.server.requests, [])
+        choice = self.run_cli("--model", MODELS[1])
+        self.assertEqual(choice.returncode, 0, choice.stderr)
+        self.assertIn(f"使用 {MODELS[1]} 生图。想换模型时，请主动告诉我。", choice.stderr)
+        self.assertEqual(json.loads(self.run_cli("--default-model").stdout), MODELS[1])
+        reused = self.run_cli()
+        self.assertEqual(reused.returncode, 0, reused.stderr)
+        self.assertIn(f"继续用 {MODELS[1]} 生图。想换模型时，请主动告诉我。", reused.stderr)
+        self.assertEqual(self.server.requests[-1][3]["model"], MODELS[1])
+        self.assertEqual([request[0] for request in self.server.requests], ["GET", "POST", "POST"])
+        self.assertEqual(self.run_cli("--model", MODELS[0]).returncode, 0)
+        self.assertEqual(json.loads(self.run_cli("--default-model").stdout), MODELS[0])
+        self.assertNotEqual(self.run_cli("--model", "not-listed").returncode, 0)
+        self.assertEqual(json.loads(self.run_cli("--default-model").stdout), MODELS[0])
+
+    def test_changes_default_without_generating(self):
+        result = self.run_cli("--set-default-model", MODELS[1])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.run_cli("--default-model").stdout), MODELS[1])
+        self.assertEqual([request[0] for request in self.server.requests], ["GET"])
+
+    def test_removed_model_and_different_keys_require_selection(self):
+        self.assertEqual(self.run_cli("--model", MODELS[1]).returncode, 0)
+        key = self.env["SUB2API_IMAGE_API_KEY"]
+        self.env["SUB2API_IMAGE_API_KEY"] = "mock-other-key"
+        self.assertEqual(json.loads(self.run_cli("--default-model").stdout), None)
+        self.env["SUB2API_IMAGE_API_KEY"] = key
+        self.server.models = (MODELS[0],)
+        self.assertEqual(self.run_cli("--refresh-models").returncode, 0)
+        self.assertEqual(json.loads(self.run_cli("--default-model").stdout), None)
+        self.assertNotEqual(self.run_cli().returncode, 0)
+        self.assertEqual(sum(request[0] == "POST" for request in self.server.requests), 1)
 
     def test_truncated_stream_saves_nothing(self):
         self.server.truncated = True

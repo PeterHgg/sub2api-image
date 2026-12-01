@@ -1,6 +1,6 @@
 ---
 name: sub2api-image
-description: Generate actual still images through a configured Sub2API gateway. Use when the user asks to draw or generate a new picture, illustration, cover, poster, or photo (生图、生成图片、画一张图、做张封面), or to list or refresh Sub2API image models. Do not use for prompt writing only, image editing, charts, or SVG/code requests. Respect explicit requests for a different provider.
+description: Generate actual still images through a configured Sub2API gateway. Use when the user asks to draw or generate a new picture, illustration, cover, poster, or photo (生图、生成图片、画一张图、做张封面), or to list, refresh, or change Sub2API image models. Do not use for prompt writing only, image editing, charts, or SVG/code requests. Respect explicit requests for a different provider.
 compatibility: Requires Python 3.9 or newer, a shell, and network access to a configured Sub2API gateway.
 ---
 
@@ -8,17 +8,11 @@ compatibility: Requires Python 3.9 or newer, a shell, and network access to a co
 
 脚本相对本 Skill 的根目录位于 [scripts/generate.py](scripts/generate.py)。在 Claude Code 中使用 `${CLAUDE_SKILL_DIR}` 定位脚本；其它客户端使用本 `SKILL.md` 所在目录的绝对路径。不要切换工作目录，默认图片保存到用户当前工作区。
 
-1. 用户未指定模型时，先查询候选。如果用户只询问模型列表，列出列表后停止，不发起生图。
+1. 用户要求生图，既没指定模型，也没要求更换模型时，先用 `python3 "${CLAUDE_SKILL_DIR}/scripts/generate.py" --default-model` 读取上次选择。返回 JSON 字符串时，复用该模型直接生成，不等确认，也不重复列模型。生成命令省略 `--model`，以免把复用当作一次新选择。返回 `null` 时，说明首次使用或上次模型已不在当前列表中，此时才列候选、等用户选择。查询报错时不要猜测模型。
 
-   ```bash
-   python3 "${CLAUDE_SKILL_DIR}/scripts/generate.py" --list-models
-   ```
+2. 用户首次选择、想换模型但未指定 ID，或只询问模型列表时，用 `--list-models` 列出候选。需要最新列表时用 `--refresh-models`。只问列表时不要生成图片。用户只要求更改默认模型时，在用户选定后用 `--set-default-model '模型 ID'` 保存，不发起生图。列表来自 `GET /v1/models`，按网关和 Key 缓存 5 分钟；查询不提交提示词，也不产生生图费用。模型候选按已知模型命名识别；网关列表里的自定义生图别名也可明确指定。没有候选时检查分组、白名单或专用 Key。
 
-   列表来自 `GET /v1/models`，按网关地址和 Key 缓存 5 分钟。需要最新模型或刚修改分组时，用 `--refresh-models` 代替 `--list-models`。列表查询不提交提示词，不产生生图费用。
-
-2. 展示网关返回的生图候选 ID，让用户选择，再生成。不要自动选择或固化默认生图模型。用户已明确指定模型 ID 时跳过展示步骤，脚本会用同一份模型列表验证 ID。模型候选按已知模型命名识别；自定义别名可能不会自动列出，用户可以明确指定支持 Images API 且在模型列表里的别名。若没有候选，检查分组、白名单或专用生图 Key。列出不保证具备调用权限。
-
-3. 用选定模型生成一张图。保留主体、风格、构图和图中文字等要求，不附带项目代码、密钥、环境变量或无关聊天内容。将下例的模型 ID 和提示词换成实际值。路径、模型 ID 都要作为 shell 数据正确引用；使用带引号、且不会与提示词任一整行相同的 heredoc 分隔符。
+3. 每次生成前，都先发一条用户可见的消息，说明实际使用的模型和怎么切换。复用时说「这次继续用 `模型 ID` 生图。想换模型的话，下次主动告诉我，直接说『换个生图模型』或指定模型名即可。」用户明确选了新模型时，说「这次用 `模型 ID` 生图。以后想换的话，主动告诉我即可。」这是告知，不是确认；发完直接执行，不等用户再回复。用户明确指定 ID 时传 `--model`，它会在通过模型列表验证后成为下次默认值。保留主体、风格、构图和图中文字，不附带项目代码、密钥、环境变量或无关聊天内容。将示例模型 ID 和提示词替换成实际值；复用默认值时去掉 `--model` 及其值。路径和模型 ID 作为 shell 数据正确引用；使用带引号、且不会与提示词任一整行相同的 heredoc 分隔符。
 
    ```bash
    python3 "${CLAUDE_SKILL_DIR}/scripts/generate.py" --model '用户选择的模型ID' <<'SUB2API_IMAGE_PROMPT'

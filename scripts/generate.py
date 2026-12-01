@@ -81,10 +81,47 @@ def image_route(model):
     return None
 
 
+def scope_id(base, key):
+    return sha256(f"{base}\0{key}".encode()).hexdigest()
+
+
+def write_json(path, value):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temp = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+            temp = Path(file.name)
+            json.dump(value, file, ensure_ascii=False)
+        temp.replace(path)
+    finally:
+        if temp:
+            temp.unlink(missing_ok=True)
+
+
+def preference_path(base, key):
+    state_dir = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    return state_dir / "sub2api-image" / f"{scope_id(base, key)}.json"
+
+
+def default_model(base, key):
+    try:
+        model = json.loads(preference_path(base, key).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(model, str) and model in model_ids(base, key):
+        return model
+    return None
+
+
+def remember_model(base, key, model):
+    if model not in model_ids(base, key):
+        raise ValueError("所选模型不在当前 Key 的模型列表中；可用 --refresh-models 重新查询。")
+    write_json(preference_path(base, key), model)
+
+
 def model_ids(base, key, refresh=False):
     cache_dir = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache") / "sub2api-image"
-    scope = sha256(f"{base}\0{key}".encode()).hexdigest()
-    cache = cache_dir / f"{scope}.json"
+    cache = cache_dir / f"{scope_id(base, key)}.json"
     if not refresh:
         try:
             with cache.open(encoding="utf-8") as file:
@@ -102,19 +139,10 @@ def model_ids(base, key, refresh=False):
         raise ValueError("网关没有返回有效的模型列表。")
     ids = sorted({item["id"] for item in data if isinstance(item, dict)
                   and isinstance(item.get("id"), str) and item["id"].isprintable()})
-    temp = None
     try:
-        cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=cache_dir, delete=False) as file:
-            temp = Path(file.name)
-            json.dump(ids, file, ensure_ascii=False)
-        temp.replace(cache)
+        write_json(cache, ids)
     except OSError:
-        if temp:
-            try:
-                temp.unlink(missing_ok=True)
-            except OSError:
-                pass
+        pass
     return ids
 
 
@@ -194,13 +222,21 @@ def generate(args, base, key):
     prompt = sys.stdin.buffer.read().decode("utf-8").removesuffix("\n")
     if not prompt.strip():
         raise ValueError("缺少提示词，请通过标准输入提供。")
-    if args.model not in model_ids(base, key):
-        raise ValueError("所选模型不在当前 Key 的模型列表中；可用 --refresh-models 重新查询。")
-    route = image_route(args.model) or "images-json"
+    model = args.model
+    if model is None:
+        model = default_model(base, key)
+        if model is None:
+            raise ValueError("没有可继续使用的模型；请用 --list-models 查看候选，并通过 --model 选择。")
+        action = "继续用"
+    else:
+        remember_model(base, key, model)
+        action = "使用"
+    print(f"{action} {model} 生图。想换模型时，请主动告诉我。", file=sys.stderr, flush=True)
+    route = image_route(model) or "images-json"
     output_format = FORMATS[args.output.suffix.lower()] if args.output else "png"
     if route == "responses":
         path = "/v1/responses"
-        tool = {"type": "image_generation", "action": "generate", "model": args.model, "output_format": output_format}
+        tool = {"type": "image_generation", "action": "generate", "model": model, "output_format": output_format}
         if args.size:
             tool["size"] = args.size
         body = {
@@ -220,7 +256,7 @@ def generate(args, base, key):
                 "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]}}
     else:
         path = "/v1/images/generations"
-        body = {"model": args.model, "prompt": prompt, "n": 1, "response_format": "b64_json"}
+        body = {"model": model, "prompt": prompt, "n": 1, "response_format": "b64_json"}
         if route == "images-stream":
             body.update(stream=True, output_format=output_format)
         if args.size:
@@ -243,7 +279,9 @@ def generate(args, base, key):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    mode = parser.add_mutually_exclusive_group(required=True)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--default-model", action="store_true", help="查询仍可用的上次所选模型，不生图")
+    mode.add_argument("--set-default-model", metavar="MODEL", help="设置下次默认模型，不生图")
     mode.add_argument("--list-models", action="store_true", help="列出可识别的生图模型（缓存 5 分钟）")
     mode.add_argument("--refresh-models", action="store_true", help="跳过缓存，重新查询生图模型")
     mode.add_argument("--model", help="从当前网关模型列表选择的模型 ID")
@@ -252,7 +290,12 @@ def main():
     args = parser.parse_args()
     try:
         base, key = gateway_base(), gateway_key()
-        if args.list_models or args.refresh_models:
+        if args.default_model:
+            print(json.dumps(default_model(base, key), ensure_ascii=False))
+        elif args.set_default_model is not None:
+            remember_model(base, key, args.set_default_model)
+            print(json.dumps(args.set_default_model, ensure_ascii=False))
+        elif args.list_models or args.refresh_models:
             models = model_ids(base, key, refresh=args.refresh_models)
             print(json.dumps([model for model in models if image_route(model)], ensure_ascii=False))
         else:
